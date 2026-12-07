@@ -81,12 +81,14 @@ const pen = new Intl.NumberFormat("es-PE", {
 
 type ApiCardInfo = {
   imageUrl: string | null;
+  cardType: string | null;
 };
 
 type ApiCardSuggestion = {
   code: string;
   name: string;
   imageUrl: string | null;
+  cardType: string | null;
 };
 
 const CARD_API_BASE = "https://optcgapi.com";
@@ -100,6 +102,16 @@ let cardSetIndexRequest: Promise<string[]> | null = null;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function getCardTypeLabel(cardType: string): string {
+  const labels: Record<string, string> = {
+    character: "Personaje",
+    event: "Evento",
+    leader: "Líder",
+    stage: "Escenario",
+  };
+  return labels[cardType.toLowerCase()] ?? cardType;
 }
 
 function getEditDistance(first: string, second: string): number {
@@ -201,6 +213,9 @@ function getCardSetSuggestions(prefix: string): Promise<ApiCardSuggestion[]> {
             code,
             name: typeof entry.card_name === "string" ? entry.card_name : code,
             imageUrl,
+            cardType: typeof entry.card_type === "string" && entry.card_type.trim()
+              ? entry.card_type.trim()
+              : null,
           };
           const existing = suggestions.get(code);
           const isBaseArt = typeof entry.card_image_id === "string" && entry.card_image_id.toUpperCase() === code;
@@ -213,9 +228,9 @@ function getCardSetSuggestions(prefix: string): Promise<ApiCardSuggestion[]> {
       const cards = Array.from(suggestions.values(), ({ card }) => card)
         .sort((first, second) => first.code.localeCompare(second.code));
       cards.forEach((card) => {
-        if (card.imageUrl) {
+        if (card.imageUrl || card.cardType) {
           cardApiCache.set(card.code, {
-            info: { imageUrl: card.imageUrl },
+            info: { imageUrl: card.imageUrl, cardType: card.cardType },
             expiresAt: Date.now() + CARD_API_CACHE_TTL,
           });
         }
@@ -245,7 +260,7 @@ function getCardApiInfo(code: string): Promise<ApiCardInfo | null> {
   const request = getCardSetSuggestions(setPrefix)
     .then((cards) => {
       const card = cards.find((suggestion) => suggestion.code === normalizedCode);
-      return card ? { imageUrl: card.imageUrl } : null;
+      return card ? { imageUrl: card.imageUrl, cardType: card.cardType } : null;
     })
     .then((info) => {
       cardApiCache.set(normalizedCode, {
@@ -412,6 +427,7 @@ function App() {
   const [marketPriceMax, setMarketPriceMax] = useState("");
   const [marketSellerFilter, setMarketSellerFilter] = useState("all");
   const [marketStockFilter, setMarketStockFilter] = useState<"all" | "single" | "multiple">("all");
+  const [marketCardTypeFilter, setMarketCardTypeFilter] = useState("all");
   const [selectedListingId, setSelectedListingId] = useState<string | null>(null);
   const [newCardCode, setNewCardCode] = useState("");
   const [newCardImageName, setNewCardImageName] = useState("");
@@ -432,12 +448,20 @@ function App() {
   const [inventoryPriceMin, setInventoryPriceMin] = useState("");
   const [inventoryPriceMax, setInventoryPriceMax] = useState("");
   const [inventorySortMode, setInventorySortMode] = useState<ListingSortMode>("code");
+  const [inventoryCardTypeFilter, setInventoryCardTypeFilter] = useState("all");
+  const [ordersCardTypeFilter, setOrdersCardTypeFilter] = useState("all");
+  const [cardTypesByCode, setCardTypesByCode] = useState<Record<string, string>>({});
+  const [cardTypeLookupStatus, setCardTypeLookupStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [activePage, setActivePage] = useState<"market" | "inventory" | "orders" | "profile">("market");
   const [seriesFilter, setSeriesFilter] = useState("all");
   const [setPrefix, setSetPrefix] = useState("OP17");
   const [lastCardNumber, setLastCardNumber] = useState("120");
 
   const activeUser = store.users.find((user) => user.id === store.activeUserId) ?? null;
+  const myOrders = useMemo(
+    () => store.orders.filter((order) => order.buyerId === activeUser?.id),
+    [activeUser?.id, store.orders],
+  );
   const isNewCardCodeValid = /^[A-Z]{2}\d{2}-\d{3}$/.test(newCardCode);
   const normalizedCardCode = newCardCode.trim().toUpperCase();
   const cardCodeParts = normalizedCardCode.match(/^([A-Z]{2}\d{2})(?:-(.*))?$/);
@@ -514,11 +538,50 @@ function App() {
   const activeInventorySeries = inventorySeries.includes(inventorySeriesFilter)
     ? inventorySeriesFilter
     : "all";
+  const typeSourceCodes = useMemo(() => {
+    if (activePage === "market") {
+      return store.listings
+        .filter((listing) => listing.stock > 0 && listing.sellerId !== activeUser?.id)
+        .map((listing) => listing.code);
+    }
+    if (activePage === "inventory") return myListings.map((listing) => listing.code);
+    if (activePage === "orders") return myOrders.map((order) => order.code);
+    return [];
+  }, [activePage, activeUser?.id, myListings, myOrders, store.listings]);
+  const typeSetPrefixes = useMemo(
+    () => Array.from(new Set(typeSourceCodes.map((code) => code.slice(0, 4))))
+      .filter(Boolean)
+      .sort((first, second) => first.localeCompare(second)),
+    [typeSourceCodes],
+  );
+  const cardTypeOptions = useMemo(
+    () => Array.from(new Set(typeSourceCodes.map((code) => cardTypesByCode[code]).filter((type): type is string => Boolean(type))))
+      .sort((first, second) => getCardTypeLabel(first).localeCompare(getCardTypeLabel(second))),
+    [cardTypesByCode, typeSourceCodes],
+  );
+  const hasUnidentifiedCardTypes = (cardTypeLookupStatus === "ready" || cardTypeLookupStatus === "error") &&
+    typeSourceCodes.some((code) => !cardTypesByCode[code]);
+  const marketTypeFilterAvailable = marketCardTypeFilter === "all" ||
+    cardTypeOptions.includes(marketCardTypeFilter) ||
+    (marketCardTypeFilter === "unknown" && hasUnidentifiedCardTypes);
+  const inventoryTypeFilterAvailable = inventoryCardTypeFilter === "all" ||
+    cardTypeOptions.includes(inventoryCardTypeFilter) ||
+    (inventoryCardTypeFilter === "unknown" && hasUnidentifiedCardTypes);
+  const ordersTypeFilterAvailable = ordersCardTypeFilter === "all" ||
+    cardTypeOptions.includes(ordersCardTypeFilter) ||
+    (ordersCardTypeFilter === "unknown" && hasUnidentifiedCardTypes);
+  const activeMarketCardTypeFilter = marketTypeFilterAvailable ? marketCardTypeFilter : "all";
+  const activeInventoryCardTypeFilter = inventoryTypeFilterAvailable ? inventoryCardTypeFilter : "all";
+  const activeOrdersCardTypeFilter = ordersTypeFilterAvailable ? ordersCardTypeFilter : "all";
   const inventoryListings = useMemo(() => {
     const term = inventorySearch.trim().toUpperCase();
     return myListings.filter((listing) =>
       (!term || listing.code.includes(term)) &&
       (activeInventorySeries === "all" || listing.code.startsWith(`${activeInventorySeries}-`)) &&
+      (activeInventoryCardTypeFilter === "all" ||
+        (activeInventoryCardTypeFilter === "unknown"
+          ? !cardTypesByCode[listing.code]
+          : cardTypesByCode[listing.code] === activeInventoryCardTypeFilter)) &&
       (inventoryStatusFilter !== "market" || listing.stock > 0) &&
       (inventoryStatusFilter !== "draft" || listing.stock === 0) &&
       (inventoryStatusFilter !== "low" || (listing.stock > 0 && listing.stock <= 2)) &&
@@ -529,7 +592,7 @@ function App() {
       if (inventorySortMode === "stock-desc") return second.stock - first.stock;
       return first.code.localeCompare(second.code);
     });
-  }, [activeInventorySeries, inventoryPriceMax, inventoryPriceMin, inventorySearch, inventorySortMode, inventoryStatusFilter, myListings]);
+  }, [activeInventoryCardTypeFilter, activeInventorySeries, cardTypesByCode, inventoryPriceMax, inventoryPriceMin, inventorySearch, inventorySortMode, inventoryStatusFilter, myListings]);
   const availableSeries = useMemo(() => {
     const counts = new Map<string, number>();
     store.listings.forEach((listing) => {
@@ -563,6 +626,10 @@ function App() {
         listing.stock > 0 &&
         (!term || listing.code.includes(term) || listing.cardName?.toUpperCase().includes(term)) &&
         (activeSeriesFilter === "all" || listing.code.startsWith(`${activeSeriesFilter}-`)) &&
+        (activeMarketCardTypeFilter === "all" ||
+          (activeMarketCardTypeFilter === "unknown"
+            ? !cardTypesByCode[listing.code]
+            : cardTypesByCode[listing.code] === activeMarketCardTypeFilter)) &&
         (activeMarketSeller === "all" || listing.sellerName === activeMarketSeller) &&
         (marketStockFilter === "all" ||
           (marketStockFilter === "single" ? listing.stock === 1 : listing.stock >= 2)) &&
@@ -574,10 +641,20 @@ function App() {
       if (sortMode === "stock-desc") return second.stock - first.stock;
       return first.code.localeCompare(second.code);
     });
-  }, [activeMarketSeller, activeSeriesFilter, activeUser?.id, marketPriceMax, marketPriceMin, marketStockFilter, search, sortMode, store.listings]);
+  }, [activeMarketCardTypeFilter, activeMarketSeller, activeSeriesFilter, activeUser?.id, cardTypesByCode, marketPriceMax, marketPriceMin, marketStockFilter, search, sortMode, store.listings]);
+  const filteredOrders = useMemo(
+    () => myOrders.filter((order) =>
+      activeOrdersCardTypeFilter === "all" ||
+      (activeOrdersCardTypeFilter === "unknown"
+        ? !cardTypesByCode[order.code]
+        : cardTypesByCode[order.code] === activeOrdersCardTypeFilter),
+    ),
+    [activeOrdersCardTypeFilter, cardTypesByCode, myOrders],
+  );
   const hasMarketFilters = Boolean(
     search.trim() ||
     activeSeriesFilter !== "all" ||
+    activeMarketCardTypeFilter !== "all" ||
     activeMarketSeller !== "all" ||
     marketStockFilter !== "all" ||
     marketPriceMin ||
@@ -588,13 +665,51 @@ function App() {
     inventorySearch.trim() ||
     inventoryStatusFilter !== "all" ||
     activeInventorySeries !== "all" ||
+    activeInventoryCardTypeFilter !== "all" ||
     inventoryPriceMin ||
     inventoryPriceMax ||
     inventorySortMode !== "code",
   );
+  const hasOrdersFilters = activeOrdersCardTypeFilter !== "all";
   const selectedListing = store.listings.find(
     (listing) => listing.id === selectedListingId && listing.stock > 0,
   ) ?? null;
+
+  useEffect(() => {
+    let active = true;
+    if (typeSetPrefixes.length === 0) {
+      setCardTypeLookupStatus("ready");
+      return () => {
+        active = false;
+      };
+    }
+
+    setCardTypeLookupStatus("loading");
+    void Promise.all(typeSetPrefixes.map(async (prefix) => {
+      try {
+        return { cards: await getCardSetSuggestions(prefix), prefix };
+      } catch (error) {
+        console.error(`No se pudieron cargar los tipos de carta del set ${prefix}.`, error);
+        return { cards: null, prefix };
+      }
+    })).then((results) => {
+      if (!active) return;
+      setCardTypesByCode((current) => {
+        const next = { ...current };
+        results.forEach(({ cards }) => {
+          cards?.forEach((card) => {
+            if (card.cardType) next[card.code] = card.cardType;
+          });
+        });
+        return next;
+      });
+      setCardTypeLookupStatus(results.some(({ cards }) => cards === null) ? "error" : "ready");
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [typeSetPrefixes]);
 
   useEffect(() => {
     try {
@@ -775,6 +890,7 @@ function App() {
     setInventoryPriceMin("");
     setInventoryPriceMax("");
     setInventorySortMode("code");
+    setInventoryCardTypeFilter("all");
     setRecentlyAddedListingId(listing.id);
     setNotice(
       stock > 0
@@ -907,8 +1023,6 @@ function App() {
     setNotice("Se actualizaron los datos de tu usuario.");
   }
 
-  const myOrders = store.orders.filter((order) => order.buyerId === activeUser?.id);
-
   return (
     <>
       <header className="topbar">
@@ -1036,6 +1150,7 @@ function App() {
                   setSeriesFilter("all");
                   setMarketSellerFilter("all");
                   setMarketStockFilter("all");
+                  setMarketCardTypeFilter("all");
                   setMarketPriceMin("");
                   setMarketPriceMax("");
                   setSortMode("code");
@@ -1057,6 +1172,27 @@ function App() {
                 {marketSellers.map((seller) => (
                   <option key={seller.name} value={seller.name}>{seller.name} ({seller.count})</option>
                 ))}
+              </select>
+            </label>
+            <label className="filter-field">
+              <span>Tipo de carta</span>
+              <select
+                value={activeMarketCardTypeFilter}
+                onChange={(event) => setMarketCardTypeFilter(event.currentTarget.value)}
+                aria-label="Filtrar mercado por tipo de carta"
+                disabled={cardTypeLookupStatus === "loading" && cardTypeOptions.length === 0}
+              >
+                <option value="all">Todos los tipos</option>
+                {cardTypeOptions.map((cardType) => (
+                  <option key={cardType} value={cardType}>{getCardTypeLabel(cardType)}</option>
+                ))}
+                {hasUnidentifiedCardTypes && <option value="unknown">Tipo no disponible</option>}
+                {cardTypeOptions.length === 0 && cardTypeLookupStatus === "loading" && (
+                  <option value="loading" disabled>Cargando tipos…</option>
+                )}
+                {cardTypeOptions.length === 0 && cardTypeLookupStatus === "error" && (
+                  <option value="error" disabled>Tipos no disponibles</option>
+                )}
               </select>
             </label>
             <fieldset className="price-range-filter">
@@ -1102,6 +1238,9 @@ function App() {
                 <option value="multiple">2 o más unidades</option>
               </select>
             </label>
+            {cardTypeLookupStatus === "error" && (
+              <span className="card-type-status" role="status">No se pudieron consultar algunos tipos.</span>
+            )}
           </div>
           <div className="card-grid">
             {availableListings.map((listing, index) => (
@@ -1397,6 +1536,27 @@ function App() {
                         {inventorySeries.map((series) => <option key={series} value={series}>{series}</option>)}
                       </select>
                     </label>
+                    <label className="filter-field">
+                      <span>Tipo de carta</span>
+                      <select
+                        value={activeInventoryCardTypeFilter}
+                        onChange={(event) => setInventoryCardTypeFilter(event.currentTarget.value)}
+                        aria-label="Filtrar inventario por tipo de carta"
+                        disabled={cardTypeLookupStatus === "loading" && cardTypeOptions.length === 0}
+                      >
+                        <option value="all">Todos los tipos</option>
+                        {cardTypeOptions.map((cardType) => (
+                          <option key={cardType} value={cardType}>{getCardTypeLabel(cardType)}</option>
+                        ))}
+                        {hasUnidentifiedCardTypes && <option value="unknown">Tipo no disponible</option>}
+                        {cardTypeOptions.length === 0 && cardTypeLookupStatus === "loading" && (
+                          <option value="loading" disabled>Cargando tipos…</option>
+                        )}
+                        {cardTypeOptions.length === 0 && cardTypeLookupStatus === "error" && (
+                          <option value="error" disabled>Tipos no disponibles</option>
+                        )}
+                      </select>
+                    </label>
                     <fieldset className="price-range-filter">
                       <legend>Precio (S/)</legend>
                       <label>
@@ -1452,6 +1612,7 @@ function App() {
                           setInventoryPriceMin("");
                           setInventoryPriceMax("");
                           setInventorySortMode("code");
+                          setInventoryCardTypeFilter("all");
                         }}
                       >
                         Limpiar filtros <span aria-hidden="true">×</span>
@@ -1481,6 +1642,7 @@ function App() {
                           setInventoryPriceMin("");
                           setInventoryPriceMax("");
                           setInventorySortMode("code");
+                          setInventoryCardTypeFilter("all");
                         }}
                       >
                         Mostrar todo el inventario
@@ -1577,23 +1739,69 @@ function App() {
                 <button className="empty-reset" type="button" onClick={() => navigateToPage("market")}>Explorar cartas</button>
               </div>
             ) : (
-              <div className="orders-list">
-                {myOrders.map((order) => {
-                  const matchingListings = store.listings.filter((listing) => listing.code === order.code);
-                  const sourceListing = order.listingId
-                    ? matchingListings.find((listing) => listing.id === order.listingId)
-                    : matchingListings.find((listing) => listing.sellerName === order.sellerName)
-                      ?? (matchingListings.length === 1 ? matchingListings[0] : undefined);
-                  return (
-                    <article className="purchase-row" key={order.id}>
-                      <CardArtwork code={order.code} imageData={sourceListing?.imageData} compact />
-                      <div><b>{order.code}</b><span>Vendedor: {order.sellerName}</span></div>
-                      <time dateTime={order.createdAt}>{new Date(order.createdAt).toLocaleDateString("es-PE")}</time>
-                      <strong>{pen.format(order.price)}</strong>
-                    </article>
-                  );
-                })}
-              </div>
+              <>
+                <div className="orders-filter-controls" aria-label="Filtros de compras">
+                  <label className="filter-field">
+                    <span>Tipo de carta</span>
+                    <select
+                      value={activeOrdersCardTypeFilter}
+                      onChange={(event) => setOrdersCardTypeFilter(event.currentTarget.value)}
+                      aria-label="Filtrar compras por tipo de carta"
+                      disabled={cardTypeLookupStatus === "loading" && cardTypeOptions.length === 0}
+                    >
+                      <option value="all">Todos los tipos</option>
+                      {cardTypeOptions.map((cardType) => (
+                        <option key={cardType} value={cardType}>{getCardTypeLabel(cardType)}</option>
+                      ))}
+                      {hasUnidentifiedCardTypes && <option value="unknown">Tipo no disponible</option>}
+                      {cardTypeOptions.length === 0 && cardTypeLookupStatus === "loading" && (
+                        <option value="loading" disabled>Cargando tipos…</option>
+                      )}
+                      {cardTypeOptions.length === 0 && cardTypeLookupStatus === "error" && (
+                        <option value="error" disabled>Tipos no disponibles</option>
+                      )}
+                    </select>
+                  </label>
+                  {hasOrdersFilters && (
+                    <button className="clear-filters" type="button" onClick={() => setOrdersCardTypeFilter("all")}>
+                      Limpiar filtro <span aria-hidden="true">×</span>
+                    </button>
+                  )}
+                  {cardTypeLookupStatus === "error" && (
+                    <span className="card-type-status" role="status">No se pudieron consultar algunos tipos.</span>
+                  )}
+                </div>
+                <p className="inventory-results-count" aria-live="polite">
+                  Mostrando <b>{filteredOrders.length}</b> de {myOrders.length} compras
+                </p>
+                {filteredOrders.length === 0 ? (
+                  <div className="empty-state account-empty">
+                    <span>⌕</span>
+                    <h3>No hay compras de este tipo</h3>
+                    <button className="empty-reset" type="button" onClick={() => setOrdersCardTypeFilter("all")}>
+                      Mostrar todas las compras
+                    </button>
+                  </div>
+                ) : (
+                  <div className="orders-list">
+                    {filteredOrders.map((order) => {
+                      const matchingListings = store.listings.filter((listing) => listing.code === order.code);
+                      const sourceListing = order.listingId
+                        ? matchingListings.find((listing) => listing.id === order.listingId)
+                        : matchingListings.find((listing) => listing.sellerName === order.sellerName)
+                          ?? (matchingListings.length === 1 ? matchingListings[0] : undefined);
+                      return (
+                        <article className="purchase-row" key={order.id}>
+                          <CardArtwork code={order.code} imageData={sourceListing?.imageData} compact />
+                          <div><b>{order.code}</b><span>Vendedor: {order.sellerName}</span></div>
+                          <time dateTime={order.createdAt}>{new Date(order.createdAt).toLocaleDateString("es-PE")}</time>
+                          <strong>{pen.format(order.price)}</strong>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
             )}
           </section>
         )}
